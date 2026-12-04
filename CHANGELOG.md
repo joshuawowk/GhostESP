@@ -4,6 +4,13 @@
 Untagged entries are by ([@jaylikesbunda](https://github.com/jaylikesbunda)). A trailing `@handle` credits a guest contributor for that specific line. "Ported from / adapted from" credits the upstream source a feature was based on, not GhostESP authorship.
 
 
+## Unreleased
+
+### Fixed
+
+- Tab5: `scanap` no longer reports "Found 0 access points" on the first scan after boot. The blocking scan now waits for `WIFI_EVENT_SCAN_DONE` instead of trusting the esp-hosted blocking call, which could return before the C6 scan completed. - @joshuawowk
+
+
 ## v2.2.3
 
 ### Added
