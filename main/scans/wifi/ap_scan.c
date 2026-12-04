@@ -25,9 +25,11 @@
 #include "managers/views/terminal_screen.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
+#include "esp_event.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +41,32 @@ static const char *TAG = "APScan";
 
 void wifi_manager_configure_sta_from_settings(void);
 void wifi_manager_set_reconnect_hold(bool hold);
+
+// Scan-done signalling for the blocking scan path (GhostESP #18).
+//
+// On the Tab5 the Wi-Fi radio is the on-board ESP32-C6 over esp-hosted, where
+// esp_wifi_scan_start(block=true) can return before WIFI_EVENT_SCAN_DONE has
+// landed on the host - especially on the first scan after boot, when an
+// esp_wifi_get_mac() RPC to the C6 (from the IDF default STA-start handler)
+// times out and skews the timing. The AP count was then read while the result
+// set was still empty, so `scanap` printed "Found 0 access points" and the real
+// APs only appeared on a later `stopscan`. Waiting for the event itself makes
+// the count reflect the completed scan. On native-Wi-Fi targets the event has
+// already fired by the time the blocking call returns, so this wait is a no-op.
+#define AP_SCAN_DONE_BIT      (1 << 0)
+// Upper bound on the extra wait: the blocking call has already spent the scan
+// window, so the event is normally already set or arrives within the sweep. Cap
+// it so a scan that never signals done falls back to the previous behaviour
+// instead of hanging the console.
+#define AP_SCAN_DONE_WAIT_MS  12000
+static EventGroupHandle_t s_scan_done_eg = NULL;
+
+static void ap_scan_done_evt(void *arg, esp_event_base_t base, int32_t id, void *data) {
+    (void)arg; (void)base; (void)id; (void)data;
+    if (s_scan_done_eg != NULL) {
+        xEventGroupSetBits(s_scan_done_eg, AP_SCAN_DONE_BIT);
+    }
+}
 
 static void restore_wifi_after_scan(void) {
     (void)ap_manager_restore_after_attack("ap scan stop");
@@ -353,6 +381,10 @@ void ap_scan_start(void) {
     log_heap_status(TAG, "scan_start_pre");
     status_display_show_status("WiFi Scanning...");
 
+    // Declared up front so the early `goto cleanup` paths don't jump over them.
+    esp_event_handler_instance_t scan_done_handler = NULL;
+    bool scan_done_armed = false;
+
     // Free any previous selections or scan buffers before starting a fresh scan
     if (selected_aps != NULL) {
         free(selected_aps);
@@ -444,14 +476,44 @@ void ap_scan_start(void) {
     TERMINAL_VIEW_ADD_TEXT("Please wait 5 Seconds...\n");
 #endif
 
+    // Arm the scan-done listener before starting the scan so no event is missed
+    // (see AP_SCAN_DONE_BIT note). Falls back to the old behaviour if the event
+    // group or handler can't be set up.
+    if (s_scan_done_eg == NULL) {
+        s_scan_done_eg = xEventGroupCreate();
+    }
+    if (s_scan_done_eg != NULL) {
+        xEventGroupClearBits(s_scan_done_eg, AP_SCAN_DONE_BIT);
+        if (esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE,
+                                                 ap_scan_done_evt, NULL,
+                                                 &scan_done_handler) == ESP_OK) {
+            scan_done_armed = true;
+        }
+    }
+
     err = esp_wifi_scan_start(&scan_config, true);
 
     if (err != ESP_OK) {
+        if (scan_done_armed) {
+            esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_SCAN_DONE,
+                                                  scan_done_handler);
+        }
         printf("WiFi scan failed to start: %s", esp_err_to_name(err));
         TERMINAL_VIEW_ADD_TEXT("WiFi scan failed to start\n");
         log_heap_status(TAG, "scan_start_failed");
         blocking_scan_in_progress = false;
         goto cleanup;
+    }
+
+    // The blocking call can return before the scan-done event is delivered on
+    // esp-hosted; wait for the event itself (bounded) so the count below is read
+    // from a completed scan. Already-set on native targets, so this returns at
+    // once there.
+    if (scan_done_armed) {
+        xEventGroupWaitBits(s_scan_done_eg, AP_SCAN_DONE_BIT, pdTRUE, pdTRUE,
+                            pdMS_TO_TICKS(AP_SCAN_DONE_WAIT_MS));
+        esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_SCAN_DONE,
+                                              scan_done_handler);
     }
 
     ap_scan_stop();
