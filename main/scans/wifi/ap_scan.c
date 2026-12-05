@@ -39,7 +39,7 @@
 // Module tag for logging
 static const char *TAG = "APScan";
 
-void wifi_manager_configure_sta_from_settings(void);
+void wifi_manager_configure_sta_from_settings_auto(void);
 void wifi_manager_set_reconnect_hold(bool hold);
 
 // Scan-done signalling for the blocking scan path (GhostESP #18).
@@ -70,7 +70,7 @@ static void ap_scan_done_evt(void *arg, esp_event_base_t base, int32_t id, void 
 
 static void restore_wifi_after_scan(void) {
     (void)ap_manager_restore_after_attack("ap scan stop");
-    wifi_manager_configure_sta_from_settings();
+    wifi_manager_configure_sta_from_settings_auto();
     wifi_manager_set_reconnect_hold(false);
 }
 
